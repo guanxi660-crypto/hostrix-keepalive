@@ -38,3 +38,5 @@ python hostrix_bot.py --run            # 守护循环：保活+离线自动开�
 VPS：systemd `Restart=always`。GitHub Actions：cron 每天 2 次 `--claim`（对齐 24h 冷却）。
 
 session cookie 自动轮换回写 `.env`；加时叠加不重置，两槽（24h/32h）各 24h 冷却。
+
+`hostrix.website通用任务-1.0.0.user.js`：油猴备用版（浏览器挂机用，装进 Tampermonkey，功能同上）。
