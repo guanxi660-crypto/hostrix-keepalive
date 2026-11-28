@@ -1,0 +1,7 @@
+.env
+state.json
+session.json
+claim_fail.png
+__pycache__/
+*.har
+*.png
