@@ -165,19 +165,27 @@ def panel_page():
 def keepalive():
     global SESSION
     st, hdrs, _ = req("GET", f"/api/servers/{UUID}/stats")
-    # Set-Cookie 里的新 session 值回写（滑动续期，旋转 cookie）
+    # Set-Cookie 里的新 session 值：GH 模式回传 workflow（写 GITHUB_STATE），本地模式回写 .env
+    new_sess = None
     for k, v in (hdrs or {}).items():
         if k.lower() == "set-cookie" and v.startswith("session="):
-            new = v.split(";")[0].split("=", 1)[1]
-            if new and new != SESSION:
-                print("[keepalive] session 已轮换，回写 .env")
-                env_path = pathlib.Path(__file__).parent / ".env"
-                txt = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-                txt = re.sub(r'HX_SESSION=.*', 'HX_SESSION=' + new, txt)
-                if 'HX_SESSION=' not in txt:
-                    txt += "\nHX_SESSION=" + new
-                env_path.write_text(txt, encoding="utf-8")
-                SESSION = new
+            cand = v.split(";")[0].split("=", 1)[1]
+            if cand and cand != SESSION:
+                new_sess = cand
+    if new_sess:
+        if os.environ.get("GH_MODE"):
+            pathlib.Path(os.environ.get("GH_STATE", "gh_state.json")).write_text(
+                json.dumps({"session": new_sess, "ts": time.time()}), encoding="utf-8")
+            print("[keepalive] session 已轮换 → gh_state.json（workflow 回传）")
+        else:
+            print("[keepalive] session 已轮换，回写 .env")
+            env_path = pathlib.Path(__file__).parent / ".env"
+            txt = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+            txt = re.sub(r'HX_SESSION=.*', 'HX_SESSION=' + new_sess, txt)
+            if 'HX_SESSION=' not in txt:
+                txt += "\nHX_SESSION=" + new_sess
+            env_path.write_text(txt, encoding="utf-8")
+        SESSION = new_sess
     print(f"[keepalive] stats HTTP {st}")
     return st == 200
 
@@ -280,15 +288,29 @@ def claim_via_browser():
         elif now_h:
             print(f"[claim] ⚠️ 回跳后 {now_h:.1f}h（领取前 {before}）——差值不足，可能没入账")
             tg(f"⚠️ Hostrix 加时未确认：剩 {now_h:.0f}h（前 {before and f'{before:.0f}'}）· {bj_time()} 北京")
-        # 4) 顺手把新 session cookie 回写（浏览器里轮换过）
+        # 4) 顺手把新 session cookie 带出来（浏览器里轮换过）：GH 模式写 gh_state.json，本地回写 .env
         cookies = page.context.cookies("https://hostrix.website")
         for c in cookies:
             if c["name"] == "session" and c["value"] != SESSION:
-                env_path = pathlib.Path(__file__).parent / ".env"
-                txt = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
-                txt = re.sub(r'HX_SESSION=.*', 'HX_SESSION=' + c["value"], txt)
-                env_path.write_text(txt, encoding="utf-8")
-                print("[claim] session 轮换已回写 .env")
+                if os.environ.get("GH_MODE"):
+                    d2 = load_state()
+                    d2["session"] = c["value"]
+                    gh_state = os.environ.get("GH_STATE", "gh_state.json")
+                    existing = {}
+                    p2 = pathlib.Path(gh_state)
+                    if p2.exists():
+                        try: existing = json.loads(p2.read_text(encoding="utf-8"))
+                        except Exception: pass
+                    existing.update({"session": c["value"], "ts": time.time()})
+                    p2.write_text(json.dumps(existing), encoding="utf-8")
+                    print("[claim] session 轮换 → gh_state.json（workflow 回传）")
+                else:
+                    env_path = pathlib.Path(__file__).parent / ".env"
+                    txt = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+                    txt = re.sub(r'HX_SESSION=.*', 'HX_SESSION=' + c["value"], txt)
+                    env_path.write_text(txt, encoding="utf-8")
+                    print("[claim] session 轮换已回写 .env")
+                SESSION = c["value"]
     return claimed
 
 # ---------- 单轮检查 ----------
@@ -346,6 +368,8 @@ if __name__ == "__main__":
     ap.add_argument("--power", help="start|stop|restart|kill")
     ap.add_argument("--run", action="store_true", help="守护循环")
     ap.add_argument("--claim", action="store_true", help="立即拉浏览器领加时")
+    ap.add_argument("--gate", action="store_true",
+                    help="GH 门禁模式：只读判可领/剩余，可领→exit 0 拉浏览器，否则 exit 2")
     a = ap.parse_args()
 
     if a.check:
@@ -353,6 +377,32 @@ if __name__ == "__main__":
     elif a.power:
         ok = power(a.power)
         sys.exit(0 if ok else 1)
+    elif a.gate:
+        # 每天 2 跳的 workflow 用：先 keepalive 续会话，再判可领。
+        # 可领 → exit 0（同一 job 继续跑 --claim）；不可领 → exit 2（跳过浏览器步）
+        if not keepalive():
+            print("[gate] 保活失败（session 死了），拉一次浏览器也不救 —— 人工重导")
+            sys.exit(3)
+        p = panel_page()
+        if not p:
+            sys.exit(3)
+        if p["remain_h"] is not None:
+            d = load_state()
+            d["remain_before"] = p["remain_h"]
+            save_state(d)
+        print(f"[gate] 剩余 {p['remain_h'] and f'{p['remain_h']:.1f}'}h 冷却 {p['cooldowns'] or '无'} 可领 {p['claimable']}")
+        if p["claimable"]:
+            sys.exit(0)
+        # 兜底：两槽冷却都 <= 10min（马上解锁）也拉一次，下一跳太晚
+        cd_s = []
+        for c in p["cooldowns"]:
+            m = re.match(r'(\d+):(\d+)', c)
+            if m:
+                cd_s.append(int(m.group(1)) * 60 + int(m.group(2)))
+        if cd_s and min(cd_s) <= 600:
+            print(f"[gate] 冷却 {min(cd_s)//60}min 内解锁，兜底拉一次")
+            sys.exit(0)
+        sys.exit(2)
     elif a.claim:
         # 先记当前剩余，再拉浏览器
         p = panel_page()

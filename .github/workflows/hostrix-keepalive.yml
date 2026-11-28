@@ -1,0 +1,155 @@
+name: hostrix-keepalive
+
+# 每天 2 跳（12h 间隔，对齐两槽各自 24h 冷却 + claim 窗口漂移）：
+#   1. --gate 只读判可领（顺带 keepalive 续 session cookie）
+#   2. 可领才拉 Camoufox 跑 cutty 门禁领加时（exit 2 = 跳过）
+#   3. session 若轮换 → gh_state.json 回传 secret（保持会话不断）
+on:
+  schedule:
+    - cron: "17 3 * * *"    # UTC，= 北京 11:17
+    - cron: "17 15 * * *"   # = 北京 23:17
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "跳过门禁直接拉浏览器领"
+        type: boolean
+        default: false
+
+permissions: {}   # 只读；回传用 API + repo 范围 PAT（secret GH_PAT），不用 GITHUB_TOKEN 写权限
+
+concurrency:
+  group: hostrix
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # secrets 不能进 step 级 if：先写 GITHUB_ENV 再条件判断
+      - name: Check secrets
+        run: |
+          echo "HAS_SESSION=${{ secrets.HX_SESSION != '' }}" >> "$GITHUB_ENV"
+          echo "HAS_PAT=${{ secrets.GH_PAT != '' }}" >> "$GITHUB_ENV"
+          echo "HAS_PROXY=${{ secrets.HX_PROXY != '' }}" >> "$GITHUB_ENV"
+
+      # 上一轮回传的 session（RotateSecret 无读接口，靠 token 本身 + 回传链路保持续命）
+      - name: Note rotated session source
+        if: env.HAS_PAT == 'true'
+        run: |
+          echo "session 来源：Secret 初值 + 每轮 --gate/--claim 后回写轮换值（若轮换发生）"
+
+      - name: Install deps
+        run: |
+          pip install "camoufox[geoip]"
+          python -m camoufox fetch
+          python -m camoufox version || true
+
+      - name: Gate (keepalive + claimable check)
+        id: gate
+        env:
+          HX_SESSION: ${{ secrets.HX_SESSION }}
+          HX_UUID: ${{ secrets.HX_UUID }}
+          HX_CSRF: ${{ secrets.HX_CSRF }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GH_MODE: "1"
+          GH_STATE: gh_state.json
+        run: |
+          set +e
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            echo "force=true，跳过门禁"
+            echo "run_claim=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python hostrix_bot.py --gate
+          rc=$?
+          echo "gate exit=$rc"
+          case $rc in
+            0) echo "run_claim=true"  >> "$GITHUB_OUTPUT" ;;
+            2) echo "run_claim=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "run_claim=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          exit 0
+
+      - name: Claim via browser
+        if: steps.gate.outputs.run_claim == 'true'
+        env:
+          HX_SESSION: ${{ secrets.HX_SESSION }}
+          HX_UUID: ${{ secrets.HX_UUID }}
+          HX_CSRF: ${{ secrets.HX_CSRF }}
+          HX_PROXY: ${{ secrets.HX_PROXY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GH_MODE: "1"
+          GH_STATE: gh_state.json
+        run: |
+          set +e
+          python hostrix_bot.py --claim
+          rc=$?
+          echo "claim exit=$rc"
+          exit 0   # 失败也要走到回传步（session 可能已轮换）
+
+      # session 轮换 → 用细粒度 PAT 回写 repo secret，下一轮接着用（会话永续）
+      - name: Write back rotated session
+        if: env.HAS_PAT == 'true' && hashFiles('gh_state.json') != ''
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_REPO_API: https://api.github.com/repos/${{ github.repository }}
+        run: |
+          python - <<'EOF'
+          import base64, json, os, urllib.request
+          from cryptography.hazmat.primitives.asymmetric import padding as apad
+          from cryptography.hazmat.primitives import serialization, hashes
+
+          api = os.environ["GH_REPO_API"]
+          tok = os.environ["GH_PAT"]
+          new = json.load(open("gh_state.json"))["session"]
+
+          req = urllib.request.Request(api + "/actions/secrets/public-key",
+                                       headers={"Authorization": "token " + tok})
+          pk = json.load(urllib.request.urlopen(req))
+          pub = serialization.load_pem_public_key(base64.b64decode(pk["key"]))
+          ct = pub.encrypt(new.encode(),
+                           apad.OAEP(mgf=apad.MGF1(hashes.SHA256()),
+                                     algorithm=hashes.SHA256(), label=None))
+          body = json.dumps({"encrypted_value": base64.b64encode(ct).decode(),
+                             "key_id": pk["key_id"]}).encode()
+          put = urllib.request.Request(api + "/actions/secrets/HX_SESSION", data=body,
+                                       method="PUT",
+                                       headers={"Authorization": "token " + tok,
+                                                "Content-Type": "application/json"})
+          print("secret write HTTP", urllib.request.urlopen(put).status)
+          EOF
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-${{ github.run_id }}
+          path: |
+            claim_fail.png
+            state.json
+            gh_state.json
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Prune old runs
+        if: env.HAS_PAT == 'true'
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_REPO_API: https://api.github.com/repos/${{ github.repository }}
+        run: |
+          RUNS=$(curl -s -H "Authorization: token $GH_PAT" "$GH_REPO_API/actions/workflows/hostrix-keepalive.yml/runs?per_page=30" \
+            | python -c "import json,sys;print(' '.join(str(r['id']) for r in json.load(sys.stdin)['workflow_runs'][:10]))")
+          for id in $RUNS; do
+            [ "$id" = "${{ github.run_id }}" ] && continue
+            curl -s -o /dev/null -X DELETE -H "Authorization: token $GH_PAT" "$GH_REPO_API/actions/runs/$id"
+          done
+          echo "pruned"
