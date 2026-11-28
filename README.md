@@ -26,6 +26,12 @@ TG_CHAT=
 HX_PROXY=127.0.0.1:1080
 ```
 
+## GitHub Actions（推荐跑法）
+
+Secrets 填：`HX_SESSION`（同 .env）、`HX_UUID`、`HX_CSRF`、`GH_PAT`（细粒度 PAT，`Contents: read + write`，用于回写轮换 session）、`TG_TOKEN`/`TG_CHAT` 可选、`HX_PROXY` 可选。
+
+ 每天 2 跳（北京 11:17 / 23:17）：`--gate` 只读判可领（顺带续 session）→ 可领才拉 Camoufox 领加时 → session 若轮换用 PAT 回写 Secret（会话永续）。不可领 = exit 2 跳过浏览器，不烧 Actions 分钟数。
+
 ## 命令
 
 ```bash
